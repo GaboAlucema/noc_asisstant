@@ -5,12 +5,7 @@ import requests
 from datetime import datetime
 from qdrant_client import QdrantClient
 from qdrant_client.models import Distance, VectorParams, PointStruct
-
-OLLAMA_URL = os.getenv("OLLAMA_URL", "http://host.docker.internal:11434")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "phi3:latest")
-OLLAMA_EMBED_MODEL = os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text")
-QDRANT_URL = os.getenv("QDRANT_URL", "http://qdrant:6333")
-COLLECTION_NAME = "noc_memoria"
+from config import OLLAMA_URL, OLLAMA_MODEL, OLLAMA_EMBED_MODEL, QDRANT_URL, COLLECTION_NAME
 
 qdrant = QdrantClient(url=QDRANT_URL)
 

@@ -2,8 +2,11 @@ import time
 import sys
 import os
 
-sys.path.append(os.path.abspath("app"))
-import ai_engine
+sys.path.insert(0, "/app")
+try:
+    from services import ai_engine
+except ImportError:
+    import ai_engine
 
 TEXTO_PRUEBA = """
 Fecha VISITA	Horario autorizado	Estado Visita	Código MINSAL	Región	Dependencia Administrativa	Sitio	Ciudad / Comuna	Dirección	Contacto en Sitio	Número Telefónico	Observacion
