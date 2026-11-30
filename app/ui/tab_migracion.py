@@ -2,6 +2,11 @@ import pandas as pd
 import streamlit as st
 from services import db, ai_engine
 
+def _limpiar(val):
+    if pd.isna(val):
+        return None
+    s = str(val).strip()
+    return None if not s or s.lower() in {"none", "nan", "null"} else s
 
 def render():
     st.subheader("Seguimiento de Cambio de Proveedor")
@@ -32,26 +37,23 @@ def render():
             if c_ok.button("✅ Confirmar y Guardar todas en PostgreSQL", use_container_width=True):
                 guardadas = 0
                 for _, row in df_editado.iterrows():
-                    cod = str(row.get("codigo_sucursal") or "").strip()
-                    nom = str(row.get("nombre_sucursal") or "").strip()
+                    cod = _limpiar(row.get("codigo_sucursal"))
+                    nom = _limpiar(row.get("nombre_sucursal"))
                     if not cod or not nom:
                         continue
 
-                    fecha_raw = str(row.get("fecha_visita") or "").strip()
-                    fecha_val = fecha_raw if fecha_raw and fecha_raw.lower() != "none" else None
-                    datos_tec = str(row.get("datos_tecnicos") or "").strip()
-                    datos_tec = datos_tec if datos_tec and datos_tec.lower() != "none" else None
+                    datos_tec = _limpiar(row.get("datos_tecnicos"))
 
                     db.registrar_avance_migracion(
                         codigo_sucursal=cod,
                         nombre_sucursal=nom,
-                        fase_actual=row.get("fase_actual") or "Factibilidad Técnica",
-                        fecha_visita=fecha_val,
-                        estado_visita=row.get("estado_visita") or "Tentativa",
-                        observaciones=row.get("observaciones") or None,
-                        direccion=row.get("direccion") or None,
-                        contacto_nombre=row.get("contacto_nombre") or None,
-                        contacto_fono=row.get("contacto_fono") or None,
+                        fase_actual=_limpiar(row.get("fase_actual")) or "Factibilidad Técnica",
+                        fecha_visita=_limpiar(row.get("fecha_visita")),
+                        estado_visita=_limpiar(row.get("estado_visita")) or "Tentativa",
+                        observaciones=_limpiar(row.get("observaciones")),
+                        direccion=_limpiar(row.get("direccion")),
+                        contacto_nombre=_limpiar(row.get("contacto_nombre")),
+                        contacto_fono=_limpiar(row.get("contacto_fono")),
                         notas_extra=datos_tec
                     )
                     if datos_tec:
@@ -79,10 +81,26 @@ def render():
         if filtro_fase:
             df_mig = df_mig[df_mig["fase_actual"].isin(filtro_fase)]
 
-        st.dataframe(
+        df_edit = st.data_editor(
             df_mig[["codigo", "sucursal", "fase_actual", "fecha_visita", "estado_visita", "contacto_nombre", "observaciones"]],
+            disabled=["codigo", "sucursal"],
             use_container_width=True,
-            hide_index=True
+            hide_index=True,
+            key="tabla_migracion_live"
         )
+
+        if st.button("💾 Guardar cambios manuales"):
+            for _, row in df_edit.iterrows():
+                db.registrar_avance_migracion(
+                    codigo_sucursal=row["codigo"],
+                    nombre_sucursal=row["sucursal"],
+                    fase_actual=_limpiar(row["fase_actual"]) or "Factibilidad Técnica",
+                    fecha_visita=_limpiar(row["fecha_visita"]),
+                    estado_visita=_limpiar(row["estado_visita"]) or "Pendiente",
+                    observaciones=_limpiar(row["observaciones"]),
+                    contacto_nombre=_limpiar(row["contacto_nombre"]),
+                )
+            st.success("Cambios guardados en PostgreSQL.")
+            st.rerun()
     else:
         st.info("Aún no hay sucursales en seguimiento de migración.")

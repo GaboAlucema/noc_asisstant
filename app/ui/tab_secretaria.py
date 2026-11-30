@@ -25,33 +25,53 @@ def render():
         if "mensajes" not in st.session_state:
             st.session_state.mensajes = []
 
-        for msg in st.session_state.mensajes:
-            with st.chat_message(msg["role"]):
-                st.markdown(msg["content"])
+        # Contenedor con scroll fijo: mantiene el chat_input siempre abajo
+        chat_box = st.container(height=480)
+        with chat_box:
+            for msg in st.session_state.mensajes:
+                with st.chat_message(msg["role"]):
+                    st.markdown(msg["content"])
 
         if pregunta := st.chat_input("Ej: ¿Qué sabemos de Juan Pérez o cómo va Coquimbo?"):
             st.session_state.mensajes.append({"role": "user", "content": pregunta})
-            with st.chat_message("user"):
-                st.markdown(pregunta)
+            with chat_box:
+                with st.chat_message("user"):
+                    st.markdown(pregunta)
 
-            with st.chat_message("assistant"):
-                with st.spinner("Consultando PostgreSQL, Qdrant y Ollama..."):
-                    sucs = db.buscar_sucursales()
-                    migs = db.get_migracion()
-                    contexto_sql = "SUCURSALES:\n" + "\n".join(
-                        [f"- {s['codigo']} ({s['nombre']}): Dir={s['direccion']}, IP={s['ip_enlace']}, Contacto={s['contacto_nombre']} ({s['contacto_fono']})" for s in sucs]
-                    )
-                    contexto_sql += "\n\nMIGRACIÓN NACIONAL:\n" + "\n".join(
-                        [f"- {m['codigo']} ({m['sucursal']}): Fase={m['fase_actual']}, Visita={m['fecha_visita']} ({m['estado_visita']}), Obs={m['observaciones']}" for m in migs]
-                    )
+                with st.chat_message("assistant"):
+                    with st.spinner("Consultando PostgreSQL, Qdrant y Ollama..."):
+                        sucs = db.buscar_contexto_sucursales(pregunta)
+                        tickets_act = db.listar_tickets(busqueda=pregunta)[:5]
 
-                    contexto_qdrant = ai_engine.buscar_memoria(pregunta, limite=4)
-                    respuesta = ai_engine.responder_asistente(pregunta, contexto_sql, contexto_qdrant)
-                    st.markdown(respuesta)
+                        bloques = [
+                            f"<sucursal codigo=\"{s['codigo']}\" nombre=\"{s['nombre']}\">"
+                            f"Dir: {s['direccion']} | Contacto: {s['contacto_nombre']} ({s['contacto_fono']}) | "
+                            f"Fase: {s['fase_actual']} ({s['fecha_visita']}) | Notas: {s['notas_extra']}</sucursal>"
+                            for s in sucs
+                        ]
+                        bloques += [
+                            f"<ticket gestick=\"{t['id_gestick']}\" econecta=\"{t['id_econecta']}\" estado=\"{t['estado']}\">"
+                            f"{t['titulo']} | Usuario: {t['usuario_afectado']} | Ubicacion: {t['ubicacion']} | Activos: {t['activos']}</ticket>"
+                            for t in tickets_act
+                        ]
+                        contexto_sql = "\n".join(bloques) if bloques else "Sin registros coincidentes."
 
-                    if contexto_qdrant:
-                        with st.expander("Antecedentes encontrados en Qdrant"):
-                            for item in contexto_qdrant:
-                                st.markdown(f"- **[{item.get('tipo')}]** ({item.get('fecha')}): {item.get('texto')}")
+                        contexto_qdrant = ai_engine.buscar_memoria(pregunta, limite=4)
+                        resultado = ai_engine.responder_asistente(pregunta, contexto_sql, contexto_qdrant)
+                        respuesta = resultado.get("respuesta", "")
+
+                        nota = ai_engine._limpiar_valor(resultado.get("nota_a_guardar"))
+                        cod = ai_engine._limpiar_valor(resultado.get("codigo_sucursal"))
+
+                        if resultado.get("guardar_datos") and nota:
+                            if cod and db.agregar_nota_sucursal(cod, nota):
+                                ai_engine.guardar_memoria(f"Sucursal {cod}: {nota}", tipo="sucursal_info", etiqueta=cod)
+                                respuesta += f"\n\n✅ *Guardado en PostgreSQL y Qdrant para `{cod}`.*"
+                            else:
+                                ai_engine.guardar_memoria(nota, tipo="nota_chat", etiqueta="general")
+                                respuesta += "\n\n✅ *Guardado en memoria semántica (Qdrant).*"
+
+                        st.markdown(respuesta)
 
             st.session_state.mensajes.append({"role": "assistant", "content": respuesta})
+            st.rerun()
