@@ -804,7 +804,7 @@ Devuelve ÚNICAMENTE un JSON válido y plano con estas 4 claves exactas:
 
 
 def procesar_avance_ia(texto_bruto: str, ticket_actual: dict, avances_previos: list) -> dict:
-    """Limpia un nuevo avance, detecta cambios de ficha y resume la solución si el caso se resolvió."""
+    """Limpia un nuevo avance preservando intentos de contacto, códigos y validaciones pendientes."""
     texto_limpio = limpiar_ruido_ticket(texto_bruto)
     if not texto_limpio:
         return {}
@@ -817,25 +817,27 @@ def procesar_avance_ia(texto_bruto: str, ticket_actual: dict, avances_previos: l
     hist_breve = "\n".join([f"- {a['comentario']}" for a in avances_previos[:4]]) or "Sin avances previos."
     texto_para_ia = texto_limpio[:6000]
 
-    prompt = f"""Eres analista del NOC de FONASA. Analiza la nueva actualización en <nuevo_avance> para enriquecer el <ticket_actual>.
-Ignora saludos o texto irrelevante.
+    prompt = f"""Eres analista del NOC de FONASA. Resume la actualización en <nuevo_avance> para la bitácora del <ticket_actual>.
 
-REGLAS:
-1. "resumen_avance": redacta en 1 a 3 frases claras qué se diagnosticó, qué se hizo y qué falta (sin saludos ni relleno).
-2. "ubicacion_actualizada": si <nuevo_avance> da una dirección, piso u oficina de FONASA más específica que la actual, escríbela completa (ignora firmas de proveedores como Amunátegui 20); si no aporta nada nuevo, pon null.
-3. "activos_actualizados": consolida los activos actuales más los nuevos (anexos, TFIP, puertos switch PoE, VLAN, IP, MAC); si no hay nuevos, pon null.
-4. "nuevo_estado": usa "Esperando Tercero" si se espera respuesta/acción de Entel o proveedor; "Resuelto - Falta Cerrar" si el problema ya quedó solucionado; "En Gestión" si sigue en revisión interna.
-5. "es_solucion": pon true SOLO si el texto confirma que el incidente ya quedó resuelto/operativo. Si sigue pendiente o en espera, pon false.
-6. "procedimiento_solucion": SOLO si "es_solucion" es true, redacta un resumen técnico claro del diagnóstico y los pasos que dieron solución al problema (uniendo el historial previo y el cierre). Si "es_solucion" es false, pon null.
+REGLAS CRÍTICAS (NO OMITIR DATOS OPERATIVOS):
+1. "resumen_avance": conserva SIEMPRE quién informó qué, números de ticket/INC, estado del enlace/equipo, **intentos de llamada o correo al usuario (exitosos o sin éxito)** y qué queda pendiente para poder cerrar.
+2. PROHIBIDO inventar hechos no escritos (si dice "parece solucionado" o "falta confirmar", NO digas que está confirmado).
+3. PROHIBIDO agregar frases de relleno como "No se han realizado cambios en los activos actuales" o "Sin cambios en ubicación".
+4. "nuevo_estado":
+   - "Esperando Tercero": si se escaló a Entel/proveedor o se espera respuesta externa.
+   - "Resuelto - Falta Cerrar": si el servicio/enlace ya se ve arriba u operativo, pero FALTA confirmar con el usuario o pedir RFO a Entel.
+   - "En Gestión": si sigue en revisión activa del NOC.
+5. "es_solucion": pon true ÚNICAMENTE si ya está confirmado con el usuario y se conoce la solución aplicada. Si falta confirmar o el usuario no contestó, pon OBLIGATORIAMENTE false.
+6. "procedimiento_solucion": SOLO si "es_solucion" es true, describe qué solucionó la falla. Si es false, pon null.
 
-Devuelve ÚNICAMENTE un JSON válido y plano con estas 6 claves:
+Devuelve ÚNICAMENTE un JSON válido con estas 6 claves:
 {{
-  "resumen_avance": "resumen técnico limpio para la bitácora",
-  "ubicacion_actualizada": "dirección/piso completo o null",
-  "activos_actualizados": "lista consolidada de activos o null",
+  "resumen_avance": "registro fiel y directo para la bitácora",
+  "ubicacion_actualizada": "nueva dirección/piso si se especifica, o null",
+  "activos_actualizados": "lista consolidada solo si aparecen activos nuevos, o null",
   "nuevo_estado": "Pendiente | En Gestión | Esperando Tercero | Resuelto - Falta Cerrar",
   "es_solucion": false,
-  "procedimiento_solucion": "resumen del procedimiento que resolvió el caso, o null"
+  "procedimiento_solucion": null
 }}
 
 <ticket_actual>
@@ -870,14 +872,28 @@ Avances previos:
             "El hilo de correos era demasiado extenso para resumir de una sola vez. Intenta pegar solo los últimos 2 o 3 correos relevantes."
         ) from e
 
+    # Candado determinista: si hay contacto fallido o confirmación pendiente, jamás marcar como solución cerrada
+    hay_pendiente_confirmar = bool(
+        re.search(
+            r"(?i)(sin\s+[eé]xito|no\s+contesta|no\s+responde|pendiente\s+(?:de\s+)?confirm|falta\s+confirm|parece\s+haber\s+sido)",
+            texto_limpio,
+        )
+    )
+
     estados_validos = {"Pendiente", "En Gestión", "Esperando Tercero", "Resuelto - Falta Cerrar", "Cerrado"}
-    es_sol = str(ia.get("es_solucion", "")).lower() in {"true", "1", "si", "sí"} or (ia.get("es_solucion") is True)
+    es_sol = (
+        str(ia.get("es_solucion", "")).lower() in {"true", "1", "si", "sí"} or (ia.get("es_solucion") is True)
+    ) and not hay_pendiente_confirmar
 
     estado_sug = _limpiar_valor(ia.get("nuevo_estado"))
-    if es_sol:
+    if es_sol or (hay_pendiente_confirmar and re.search(r"(?i)(arriba|operativo|solucionado|restablecido)", texto_limpio)):
         estado_sug = "Resuelto - Falta Cerrar"
     elif estado_sug not in estados_validos:
         estado_sug = ticket_actual.get("estado")
+
+    # Limpia muletillas residuales si el modelo pequeño insiste en ponerlas
+    resumen = _limpiar_valor(ia.get("resumen_avance")) or texto_limpio[:400]
+    resumen = re.sub(r"(?i)\s*no se han realizado cambios en los activos actuales\.?", "", resumen).strip()
 
     activos_fin = _limpiar_valor(ia.get("activos_actualizados")) or ticket_actual.get("activos") or ""
     if activos_nuevos_regex:
@@ -886,7 +902,7 @@ Avances previos:
                 activos_fin = f"{activos_fin} | {bloque}".strip(" |")
 
     return {
-        "resumen_avance": _limpiar_valor(ia.get("resumen_avance")) or texto_limpio[:400],
+        "resumen_avance": resumen,
         "id_econecta": cods_prov[0] if cods_prov else None,
         "id_gestick": gesticks[0] if gesticks else None,
         "casos_relacionados": gesticks[1:] + cods_prov[1:],
