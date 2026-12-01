@@ -8,7 +8,7 @@ t1, t2, t3, t4 = st.tabs([
     "🎫 Tickets NOC",
     "💬 Secretaria y Memoria",
     "🌐 Migración Nacional",
-    "📋 Directorio y Tareas"
+    "🏢 Sucursales"
 ])
 
 with t1:
