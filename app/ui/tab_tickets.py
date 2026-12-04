@@ -76,6 +76,52 @@ def _seguimiento_vencido(t: dict) -> bool:
     return t.get("estado") != "Cerrado" and isinstance(seg, datetime) and seg <= datetime.now()
 
 
+def _preparar_borrador_con_absorcion(borrador_nuevo: dict, ticket_ant: dict) -> dict:
+    """Combina el ticket nuevo (mandante) con los datos heredados del ticket anterior a absorber."""
+    b = dict(borrador_nuevo or {})
+    id_ges_nuevo = _limpiar_texto(b.get("id_gestick")) or _limpiar_texto(ticket_ant.get("id_gestick"))
+    id_eco_heredado = _limpiar_texto(b.get("id_econecta")) or _limpiar_texto(ticket_ant.get("id_econecta"))
+
+    rel_tokens = []
+    for fuente in (
+        b.get("casos_relacionados"),
+        ticket_ant.get("id_gestick"),
+        ticket_ant.get("id_econecta"),
+        ticket_ant.get("casos_relacionados"),
+    ):
+        if not fuente:
+            continue
+        for tok in str(fuente).split(","):
+            t_clean = tok.strip()
+            if t_clean and t_clean not in (id_ges_nuevo, id_eco_heredado) and t_clean not in rel_tokens:
+                rel_tokens.append(t_clean)
+
+    estado_cand = _limpiar_texto(b.get("estado"))
+    if not estado_cand or estado_cand in ("Resuelto - Falta Cerrar", "Cerrado"):
+        estado_cand = "En Gestión"
+
+    activos_comb = ai_engine.fusionar_activos_texto(
+        _limpiar_texto(b.get("activos")),
+        _limpiar_texto(ticket_ant.get("activos")),
+    )
+
+    return {
+        "id_gestick": id_ges_nuevo or None,
+        "id_econecta": id_eco_heredado or None,
+        "casos_relacionados": ", ".join(rel_tokens) if rel_tokens else None,
+        "categoria": _limpiar_texto(b.get("categoria")) or _limpiar_texto(ticket_ant.get("categoria")) or "Gestick",
+        "titulo": _limpiar_texto(b.get("titulo")) or _limpiar_texto(ticket_ant.get("titulo")),
+        "descripcion": _limpiar_texto(b.get("descripcion")) or _limpiar_texto(ticket_ant.get("descripcion")),
+        "usuario_afectado": _limpiar_texto(b.get("usuario_afectado")) or _limpiar_texto(ticket_ant.get("usuario_afectado")),
+        "contacto_usuario": _limpiar_texto(b.get("contacto_usuario")) or _limpiar_texto(ticket_ant.get("contacto_usuario")),
+        "ubicacion": _limpiar_texto(b.get("ubicacion")) or _limpiar_texto(ticket_ant.get("ubicacion")),
+        "codigo_sucursal": _limpiar_texto(b.get("codigo_sucursal")) or _limpiar_texto(ticket_ant.get("codigo_sucursal")) or None,
+        "activos": activos_comb,
+        "estado": estado_cand,
+        "ultimo_avance": _limpiar_texto(b.get("ultimo_avance")) or None,
+    }
+
+
 def _inyectar_estilos_noc() -> None:
     st.markdown(
         """
@@ -363,58 +409,138 @@ def _modal_nuevo_ticket() -> None:
             if raw_ticket.strip():
                 with st.spinner("Analizando texto, códigos y contexto..."):
                     try:
-                        st.session_state.borrador_ticket = ai_engine.extraer_ticket_ia(raw_ticket)
+                        extraido = ai_engine.extraer_ticket_ia(raw_ticket)
+                        st.session_state.borrador_ticket_base = dict(extraido)
+                        st.session_state.borrador_ticket = dict(extraido)
+                        st.session_state.pop("absorber_ticket_obj", None)
                         st.session_state.modal_form_ver = form_ver + 1
-                        form_ver = st.session_state.modal_form_ver
+                        st.rerun(scope="fragment")
                     except Exception as e:
                         st.error(f"Error al extraer con IA: {e}")
             else:
                 st.warning("Pega primero el texto del caso.")
 
         b = st.session_state.get("borrador_ticket", {})
-        id_ges_cand = _limpiar_texto(b.get("id_gestick")) or None
-        id_eco_cand = _limpiar_texto(b.get("id_econecta")) or None
-        dup = db.buscar_ticket_duplicado(id_ges_cand, id_eco_cand) if (id_ges_cand or id_eco_cand) else None
+        abs_obj = st.session_state.get("absorber_ticket_obj")
 
-        if dup:
+        # Si el usuario ya eligió absorber un ticket anterior, muestra el banner de confirmación activa
+        if abs_obj:
+            n_avances_prev = len(db.get_avances_ticket(abs_obj["id"]))
             with st.container(border=True):
-                d_info, d_act = st.columns([3, 2], vertical_alignment="center")
-                d_info.warning(
-                    f"⚠️ **Código ya registrado en Ticket #{dup['id']}:** {dup['titulo']}\n\n"
-                    f"`Gestick: {dup.get('id_gestick') or '-'}` · "
-                    f"`Externo: {dup.get('id_econecta') or '-'}` · `Estado: {dup.get('estado')}`"
+                ab_info, ab_cancel = st.columns([4, 1], vertical_alignment="center")
+                ab_info.success(
+                    f"🔄 **Absorbiendo Ticket #{abs_obj['id']}** (`{_formatear_ref_tabla(abs_obj)}` · Estado previo: `{abs_obj.get('estado')}`)\n\n"
+                    f"Se pre-cargaron sus códigos y datos en el formulario inferior. Al guardar, este **nuevo ticket quedará activo** "
+                    f"arrastrando los **{n_avances_prev} registro(s)** previos de bitácora y reemplazando a `#{abs_obj['id']}`."
                 )
-                if d_act.button(f"🔗 Sumar como avance en #{dup['id']}", type="primary", use_container_width=True):
-                    partes_fusion = [
-                        f"[Actualización cruzada] Ref: {id_eco_cand or id_ges_cand or '-'}",
-                        _limpiar_texto(b.get("ultimo_avance")) or _limpiar_texto(b.get("descripcion")),
-                    ]
-                    db.agregar_avance_ticket(dup["id"], " | ".join(p for p in partes_fusion if p))
-                    db.vincular_caso_en_ticket_padre(dup["id"], nuevo_gestick=id_ges_cand, nuevo_econecta=id_eco_cand)
-                    st.session_state.pop("borrador_ticket", None)
-                    _fijar_ticket_activo(dup["id"])
-                    st.session_state.flash_top = f"🔗 Información sumada al Ticket #{dup['id']}."
-                    st.rerun()
+                if ab_cancel.button("✖ Cancelar", key=f"cancel_abs_{form_ver}", use_container_width=True):
+                    st.session_state.borrador_ticket = dict(st.session_state.get("borrador_ticket_base", b))
+                    st.session_state.pop("absorber_ticket_obj", None)
+                    st.session_state.modal_form_ver = form_ver + 1
+                    st.rerun(scope="fragment")
 
-        if b and not dup:
+        elif b:
+            id_ges_cand = _limpiar_texto(b.get("id_gestick")) or None
+            id_eco_cand = _limpiar_texto(b.get("id_econecta")) or None
+            dup = db.buscar_ticket_duplicado(id_ges_cand, id_eco_cand) if (id_ges_cand or id_eco_cand) else None
+
+            if dup:
+                es_nuevo_gestick = bool(id_ges_cand and id_ges_cand != _limpiar_texto(dup.get("id_gestick")))
+                with st.container(border=True):
+                    st.warning(
+                        f"⚠️ **Código compartido con Ticket #{dup['id']}** `[{dup.get('estado')}]` — **{dup['titulo']}** "
+                        f"(`{_formatear_ref_tabla(dup)}`)"
+                    )
+                    dc1, dc2 = st.columns(2)
+                    if dc1.button(
+                        f"📥 Absorber #{dup['id']} en este nuevo ticket",
+                        key=f"abs_dup_{dup['id']}_{form_ver}",
+                        type="primary" if es_nuevo_gestick else "secondary",
+                        use_container_width=True,
+                    ):
+                        st.session_state.borrador_ticket = _preparar_borrador_con_absorcion(b, dup)
+                        st.session_state.absorber_ticket_obj = dict(dup)
+                        st.session_state.modal_form_ver = form_ver + 1
+                        st.rerun(scope="fragment")
+
+                    if dc2.button(
+                        f"🔗 Sumar como avance al #{dup['id']} actual",
+                        key=f"sum_dup_{dup['id']}_{form_ver}",
+                        type="secondary" if es_nuevo_gestick else "primary",
+                        use_container_width=True,
+                    ):
+                        partes_fusion = [
+                            f"[Actualización cruzada] Ref: {id_eco_cand or id_ges_cand or '-'}",
+                            _limpiar_texto(b.get("ultimo_avance")) or _limpiar_texto(b.get("descripcion")),
+                        ]
+                        db.agregar_avance_ticket(dup["id"], " | ".join(p for p in partes_fusion if p))
+                        db.vincular_caso_en_ticket_padre(dup["id"], nuevo_gestick=id_ges_cand, nuevo_econecta=id_eco_cand)
+                        if dup.get("estado") == "Cerrado":
+                            db.actualizar_ticket(
+                                dup["id"],
+                                id_gestick=dup.get("id_gestick") or id_ges_cand,
+                                id_econecta=dup.get("id_econecta") or id_eco_cand,
+                                casos_relacionados=dup.get("casos_relacionados"),
+                                estado="En Gestión",
+                                prioridad=dup.get("prioridad"),
+                                ubicacion=dup.get("ubicacion"),
+                                activos=dup.get("activos"),
+                                solucion_final=dup.get("solucion_final"),
+                            )
+                        st.session_state.pop("borrador_ticket", None)
+                        st.session_state.pop("borrador_ticket_base", None)
+                        _fijar_ticket_activo(dup["id"])
+                        st.session_state.flash_top = f"🔗 Información sumada al Ticket #{dup['id']}."
+                        st.rerun()
+
             ubi_cand = _limpiar_texto(b.get("ubicacion")) or None
             cod_cand = _limpiar_texto(b.get("codigo_sucursal")) or None
             act_cand = _limpiar_texto(b.get("activos")) or None
-            similares = db.buscar_tickets_similares(ubicacion=ubi_cand, codigo_sucursal=cod_cand, activos=act_cand, limite=3)
+            usu_cand = _limpiar_texto(b.get("usuario_afectado")) or None
+            ref_cand = _limpiar_texto(b.get("casos_relacionados")) or None
 
-            if similares["activos"]:
+            similares = db.buscar_tickets_similares(
+                ubicacion=ubi_cand,
+                codigo_sucursal=cod_cand,
+                activos=act_cand,
+                usuario_afectado=usu_cand,
+                referencias=ref_cand,
+                limite=4,
+            )
+            antecedentes = [t for t in similares.get("antecedentes", []) if not dup or t["id"] != dup["id"]]
+
+            if antecedentes:
                 with st.container(border=True):
-                    st.markdown("**📡 Posibles tickets activos de la misma falla / sucursal:**")
-                    for s_tk in similares["activos"]:
-                        sc1, sc2 = st.columns([3.2, 1.5], vertical_alignment="center")
-                        sc1.caption(
-                            f"**#{s_tk['id']}** `[{s_tk['estado']}]` · {_formatear_ref_tabla(s_tk)} · **{s_tk['titulo']}** "
-                            f"({s_tk.get('usuario_afectado') or '-'})"
+                    st.markdown("**🔄 Tickets previos detectados (misma referencia, anexo, usuario o sucursal):**")
+                    for s_tk in antecedentes:
+                        es_cerrado = s_tk.get("estado") == "Cerrado"
+                        sc_txt, sc_abs, sc_agr = st.columns([3.0, 1.35, 0.95], vertical_alignment="center")
+                        sc_txt.caption(
+                            f"**#{s_tk['id']}** `[{s_tk['estado']}]` · {_formatear_ref_tabla(s_tk)} · "
+                            f"**{s_tk['titulo']}** ({s_tk.get('usuario_afectado') or '-'})"
                         )
-                        if sc2.button(f"🔗 Agrupar en #{s_tk['id']}", key=f"agrupar_sim_{s_tk['id']}_{form_ver}", use_container_width=True):
+                        if sc_abs.button(
+                            f"📥 Absorber #{s_tk['id']}",
+                            key=f"abs_sim_{s_tk['id']}_{form_ver}",
+                            type="primary",
+                            help="Mantiene este NUEVO ticket como principal y arrastra los códigos, activos y bitácora del anterior.",
+                            use_container_width=True,
+                        ):
+                            st.session_state.borrador_ticket = _preparar_borrador_con_absorcion(b, s_tk)
+                            st.session_state.absorber_ticket_obj = dict(s_tk)
+                            st.session_state.modal_form_ver = form_ver + 1
+                            st.rerun(scope="fragment")
+
+                        if sc_agr.button(
+                            f"🔗 En #{s_tk['id']}",
+                            key=f"agrupar_sim_{s_tk['id']}_{form_ver}",
+                            disabled=es_cerrado,
+                            help="Agrupa como nota secundaria dentro del ticket antiguo (solo si sigue abierto).",
+                            use_container_width=True,
+                        ):
                             nota_rep = (
                                 f"[Caso agrupado {id_ges_cand or id_eco_cand or 's/n'}] "
-                                f"Reportado por {_limpiar_texto(b.get('usuario_afectado')) or 'otro usuario'} "
+                                f"Reportado por {usu_cand or 'otro usuario'} "
                                 f"({_limpiar_texto(b.get('contacto_usuario')) or '-'}). "
                                 f"Activos: {act_cand or '-'}. {_limpiar_texto(b.get('descripcion'))}"
                             )
@@ -422,15 +548,16 @@ def _modal_nuevo_ticket() -> None:
                                 s_tk["id"], nuevo_gestick=id_ges_cand, nuevo_econecta=id_eco_cand, nota_adicional=nota_rep
                             )
                             st.session_state.pop("borrador_ticket", None)
+                            st.session_state.pop("borrador_ticket_base", None)
                             _fijar_ticket_activo(s_tk["id"])
-                            st.session_state.flash_top = f"🔗 Caso agrupado en Ticket #{s_tk['id']}."
+                            st.session_state.flash_top = f"🔗 Caso agrupado dentro de Ticket #{s_tk['id']}."
                             st.rerun()
 
             consulta_qdrant = f"{_limpiar_texto(b.get('titulo'))} {ubi_cand or ''} {_limpiar_texto(b.get('descripcion'))}".strip()
-            sols_qdrant = ai_engine.buscar_soluciones_similares(consulta_qdrant, limite=2, score_minimo=0.64) if consulta_qdrant else []
+            sols_qdrant = ai_engine.buscar_soluciones_similares(consulta_qdrant, limite=2, score_minimo=0.68) if consulta_qdrant else []
             if similares["cerrados"] or sols_qdrant:
                 with st.container(border=True):
-                    st.markdown("**💡 Casos históricos resueltos similares:**")
+                    st.markdown("**💡 Soluciones históricas documentadas de referencia:**")
                     for c_tk in similares["cerrados"][:2]:
                         st.success(
                             f"**Ticket Cerrado #{c_tk['id']}** ({c_tk.get('ubicacion') or '-'}) — *{c_tk['titulo']}*\n\n"
@@ -444,9 +571,9 @@ def _modal_nuevo_ticket() -> None:
 
         with st.form(f"form_modal_nuevo_ticket_{form_ver}", border=True):
             c1, c2, c3, c4 = st.columns(4)
-            f_ges = c1.text_input("ID Gestick", value=_limpiar_texto(b.get("id_gestick")), placeholder="Ej: 646318")
-            f_eco = c2.text_input("ID Externo (Econecta / INC)", value=_limpiar_texto(b.get("id_econecta")), placeholder="Ej: INC-9754414")
-            f_rel = c3.text_input("Casos Relacionados", value=_limpiar_texto(b.get("casos_relacionados")), placeholder="Ej: INC-9722107")
+            f_ges = c1.text_input("ID Gestick", value=_limpiar_texto(b.get("id_gestick")), placeholder="Ej: 647268")
+            f_eco = c2.text_input("ID Externo (Econecta / INC)", value=_limpiar_texto(b.get("id_econecta")), placeholder="Ej: 2611-0837")
+            f_rel = c3.text_input("Casos Relacionados", value=_limpiar_texto(b.get("casos_relacionados")), placeholder="Ej: 646187")
             cat_cand = _limpiar_texto(b.get("categoria"))
             cat_idx = CATEGORIAS.index(cat_cand) if cat_cand in CATEGORIAS else 0
             f_cat = c4.selectbox("Origen / Categoría", CATEGORIAS, index=cat_idx)
@@ -458,7 +585,6 @@ def _modal_nuevo_ticket() -> None:
             f_est = t2.selectbox("Estado Inicial", ESTADOS, index=est_idx)
             f_pri = t3.selectbox("Prioridad", PRIORIDADES, index=1)
 
-            # Si es Mesa Entel o Esperando Tercero, preselecciona seguimiento en 24h
             idx_seg_def = 1 if (cat_cand == "Mesa Entel" or est_cand == "Esperando Tercero") else 0
             f_seg_op = t4.selectbox(
                 "Recordar seguimiento",
@@ -475,12 +601,19 @@ def _modal_nuevo_ticket() -> None:
             f_des = st.text_area("Descripción técnica", value=_limpiar_texto(b.get("descripcion")), height=70)
             f_ava = st.text_input("Avance inicial de bitácora (opcional)", value=_limpiar_texto(b.get("ultimo_avance")))
 
+            lbl_submit = (
+                f"✅ Registrar Nuevo Ticket y Absorber #{abs_obj['id']}"
+                if abs_obj
+                else "✅ Registrar Ticket"
+            )
             b_limpiar, b_guardar = st.columns([1, 2])
             limpiar_borrador = b_limpiar.form_submit_button("🧹 Limpiar campos", use_container_width=True)
-            guardar_nuevo = b_guardar.form_submit_button("✅ Registrar Ticket", type="primary", use_container_width=True)
+            guardar_nuevo = b_guardar.form_submit_button(lbl_submit, type="primary", use_container_width=True)
 
             if limpiar_borrador:
                 st.session_state.pop("borrador_ticket", None)
+                st.session_state.pop("borrador_ticket_base", None)
+                st.session_state.pop("absorber_ticket_obj", None)
                 st.session_state.modal_form_ver = form_ver + 1
                 st.rerun(scope="fragment")
 
@@ -488,32 +621,47 @@ def _modal_nuevo_ticket() -> None:
                 if not f_tit.strip():
                     st.error("El título es obligatorio.")
                 else:
-                    nuevo_id = db.crear_ticket(
-                        {
-                            "id_gestick": f_ges.strip() or None,
-                            "id_econecta": f_eco.strip() or None,
-                            "casos_relacionados": f_rel.strip() or None,
-                            "categoria": f_cat,
-                            "titulo": f_tit.strip(),
-                            "descripcion": f_des.strip() or None,
-                            "usuario_afectado": f_usu.strip() or None,
-                            "contacto_usuario": f_con.strip() or None,
-                            "ubicacion": f_ubi.strip() or None,
-                            "codigo_sucursal": _limpiar_texto(b.get("codigo_sucursal")) or None,
-                            "activos": f_act.strip() or None,
-                            "estado": f_est,
-                            "prioridad": f_pri,
-                        },
-                        avance_inicial=f_ava.strip() or None,
-                    )
+                    payload_nuevo = {
+                        "id_gestick": f_ges.strip() or None,
+                        "id_econecta": f_eco.strip() or None,
+                        "casos_relacionados": f_rel.strip() or None,
+                        "categoria": f_cat,
+                        "titulo": f_tit.strip(),
+                        "descripcion": f_des.strip() or None,
+                        "usuario_afectado": f_usu.strip() or None,
+                        "contacto_usuario": f_con.strip() or None,
+                        "ubicacion": f_ubi.strip() or None,
+                        "codigo_sucursal": _limpiar_texto(b.get("codigo_sucursal")) or None,
+                        "activos": f_act.strip() or None,
+                        "estado": f_est,
+                        "prioridad": f_pri,
+                    }
+                    if abs_obj:
+                        abs_id = abs_obj["id"]
+                        nuevo_id = db.crear_ticket_absorbiendo_anterior(
+                            payload_nuevo,
+                            ticket_anterior_id=abs_id,
+                            avance_inicial=f_ava.strip() or None,
+                        )
+                        ai_engine.eliminar_memoria_por_clave(f"ticket_sol_{abs_id}")
+                        msg_ok = f"🔄 Ticket #{nuevo_id} creado absorbiendo historial de #{abs_id}."
+                    else:
+                        nuevo_id = db.crear_ticket(
+                            payload_nuevo,
+                            avance_inicial=f_ava.strip() or None,
+                        )
+                        msg_ok = f"✅ Ticket #{nuevo_id} registrado correctamente."
+
                     dt_seg = _calcular_fecha_atajo(f_seg_op)
                     if dt_seg:
                         db.programar_seguimiento_ticket(nuevo_id, dt_seg)
 
                     st.session_state.pop("borrador_ticket", None)
+                    st.session_state.pop("borrador_ticket_base", None)
+                    st.session_state.pop("absorber_ticket_obj", None)
                     st.session_state.modal_form_ver = form_ver + 1
                     _fijar_ticket_activo(nuevo_id)
-                    st.session_state.flash_top = f"✅ Ticket #{nuevo_id} registrado correctamente."
+                    st.session_state.flash_top = msg_ok
                     st.rerun()
 
     with tab_rapido:
@@ -693,7 +841,6 @@ def render() -> None:
             or (not t.get("id_gestick") and not t.get("id_econecta"))
         ]
 
-    # Ordena priorizando aquellos con seguimiento vencido arriba
     tickets_filtrados.sort(
         key=lambda x: (not _seguimiento_vencido(x), -(x["actualizado_en"].timestamp() if isinstance(x.get("actualizado_en"), datetime) else 0))
     )
@@ -758,7 +905,7 @@ def render() -> None:
 
     col_ficha, col_bitacora = st.columns([1.25, 1.0], gap="medium")
 
-    # ==================== COLUMNA IZQUIERDA: FICHA, SEGUIMIENTO Y FUSIÓN ====================
+    # ==================== COLUMNA IZQUIERDA: FICHA, SEGUIMIENTO Y ABSORCIÓN ====================
     with col_ficha:
         with st.container(border=True):
             est_safe = html.escape(t_sel.get("estado") or "Pendiente")
@@ -795,7 +942,6 @@ def render() -> None:
                 unsafe_allow_html=True,
             )
 
-            # Si el ticket tiene sucursal vinculada en BD, muestra su dirección e IP directamente aquí
             info_suc = db.obtener_ficha_sucursal_rapida(t_sel.get("codigo_sucursal"))
             if info_suc:
                 dir_s = info_suc.get("direccion_nueva") or info_suc.get("direccion") or "Sin dirección"
@@ -809,7 +955,7 @@ def render() -> None:
                 )
 
             tab_resumen, tab_editar, tab_fusion = st.tabs(
-                ["📋 Vista Operativa y Reloj", "✏️ Editar y Cerrar", "🔗 Fusionar Duplicado"]
+                ["📋 Vista Operativa y Reloj", "✏️ Editar y Cerrar", "📥 Absorber Anterior / Duplicado"]
             )
 
             with tab_resumen:
@@ -856,7 +1002,6 @@ def render() -> None:
                     unsafe_allow_html=True,
                 )
 
-                # Reloj de seguimiento en 1 clic (24h, 36h, mañana o fecha)
                 st.caption("⏱️ **Agendar próximo seguimiento / espera (1 clic):**")
                 s1, s2, s3, s4, s5 = st.columns([1, 1, 1.25, 1.05, 0.8])
                 if s1.button("+24h", key=f"seg24_{sel_id}", use_container_width=True):
@@ -891,7 +1036,6 @@ def render() -> None:
                     st.session_state.flash_ticket = "🔕 Alarma de seguimiento limpiada."
                     st.rerun()
 
-                # Transición rápida de estado
                 st.caption("⚡ **Cambiar estado rápido:**")
                 qa1, qa2, qa3 = st.columns(3)
                 est_actual = t_sel.get("estado")
@@ -902,7 +1046,6 @@ def render() -> None:
                 if qa3.button("✔️ Operativo (Validar)", key=f"qa_res_{sel_id}", disabled=(est_actual == "Resuelto - Falta Cerrar"), use_container_width=True):
                     _cambiar_estado_rapido(t_sel, "Resuelto - Falta Cerrar")
 
-                # Plantilla rápida para pedir avance o RFO a Entel
                 if t_sel.get("categoria") in ("Mesa Entel", "Econecta") or t_sel.get("id_econecta") or est_actual in ("Esperando Tercero", "Resuelto - Falta Cerrar"):
                     with st.expander("📧 Texto listo para cobrar avance / pedir RFO a Entel (copiar en 1 clic)", expanded=False):
                         st.code(_generar_plantilla_entel(t_sel), language=None)
@@ -979,27 +1122,28 @@ def render() -> None:
 
             with tab_fusion:
                 st.caption(
-                    f"Absorbe dentro de **#{sel_id}** otro ticket repetido que ya esté en tu bandeja (ej. misma caída en sucursal reportada por otro funcionario). "
-                    "Se conservarán sus códigos Gestick/INC, su bitácora y su usuario, eliminando la fila duplicada."
+                    f"Absorbe dentro de **#{sel_id}** un ticket anterior (incluso si ya estaba **Cerrado** por reincidencia) o un duplicado. "
+                    "Este ticket conservará su liderazgo y arrastrará los códigos, activos y toda la bitácora previa del otro caso."
                 )
-                candidatos_fusion = [t for t in todos if t["id"] != sel_id and t.get("estado") != "Cerrado"]
+                candidatos_fusion = [t for t in todos if t["id"] != sel_id]
                 if not candidatos_fusion:
-                    st.info("No hay otros tickets abiertos para fusionar.")
+                    st.info("No hay otros tickets disponibles para absorber.")
                 else:
                     mapa_cand = {
-                        t["id"]: f"#{t['id']} [{t.get('ubicacion') or 'S/U'}] {_formatear_ref_tabla(t)} — {t['titulo']} ({t.get('usuario_afectado') or '-'})"
+                        t["id"]: f"#{t['id']} [{t.get('estado')}] {_formatear_ref_tabla(t)} — {t['titulo']} ({t.get('usuario_afectado') or '-'})"
                         for t in candidatos_fusion
                     }
                     dup_sel_id = st.selectbox(
-                        "Selecciona el ticket duplicado que quieres absorber aquí:",
+                        "Selecciona el ticket anterior o duplicado que quieres absorber aquí:",
                         options=list(mapa_cand.keys()),
                         format_func=lambda x: mapa_cand[x],
                         key=f"sel_merge_{sel_id}",
                     )
-                    if st.button(f"🔗 Absorber Ticket #{dup_sel_id} dentro de #{sel_id}", type="primary", use_container_width=True):
+                    if st.button(f"📥 Absorber Ticket #{dup_sel_id} dentro de #{sel_id}", type="primary", use_container_width=True):
                         if db.fusionar_tickets_existentes(sel_id, dup_sel_id):
+                            ai_engine.eliminar_memoria_por_clave(f"ticket_sol_{dup_sel_id}")
                             _fijar_ticket_activo(sel_id)
-                            st.session_state.flash_ticket = f"🔗 Ticket #{dup_sel_id} absorbido correctamente dentro de #{sel_id}."
+                            st.session_state.flash_ticket = f"🔄 Ticket #{dup_sel_id} absorbido completamente dentro de #{sel_id}."
                             st.rerun()
 
     # ==================== COLUMNA DERECHA: BITÁCORA TIMELINE ====================

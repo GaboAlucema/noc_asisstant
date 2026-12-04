@@ -10,10 +10,15 @@ services:
       TZ: America/Santiago
       PGTZ: America/Santiago
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - ./data/postgres:/var/lib/postgresql/data
       - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U noc_user -d noc_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
 
   qdrant:
     image: qdrant/qdrant:latest
@@ -22,7 +27,7 @@ services:
     environment:
       TZ: America/Santiago
     ports:
-      - "6333:6333"
+      - "127.0.0.1:6333:6333"
     volumes:
       - ./data/qdrant:/qdrant/storage
 
@@ -31,7 +36,7 @@ services:
     container_name: noc_app
     restart: unless-stopped
     ports:
-      - "8501:8501"
+      - "127.0.0.1:8501:8501"
     environment:
       - TZ=America/Santiago
       - DATABASE_URL=postgresql://noc_user:noc_password_local@postgres:5432/noc_db
@@ -39,10 +44,13 @@ services:
       - OLLAMA_URL=http://host.docker.internal:11434
       - OLLAMA_MODEL=qwen2.5:3b
       - OLLAMA_EMBED_MODEL=nomic-embed-text
+      - OLLAMA_NUM_CTX=8192
     volumes:
       - ./app:/app
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
-      - postgres
-      - qdrant
+      postgres:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
